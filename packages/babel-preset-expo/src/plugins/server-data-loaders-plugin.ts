@@ -4,7 +4,7 @@
  * This source code is licensed under the MIT license found in the
  * LICENSE file in the root directory of this source tree.
  */
-import type { ConfigAPI, types as t, PluginObj, PluginPass } from '@babel/core';
+import type { ConfigAPI, NodePath, types as t, PluginObj, PluginPass } from '@babel/core';
 
 import { getExpoRouterAbsoluteAppRoot, getIsLoaderBundle, toPosixPath } from '../common';
 
@@ -12,7 +12,16 @@ const debug = require('debug')('expo:babel:server-data-loaders');
 
 const LOADER_EXPORT_NAME = 'loader';
 
-export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/core')): PluginObj {
+type Binding = NonNullable<ReturnType<NodePath['scope']['getBinding']>>;
+
+type ServerDataLoadersState = PluginPass & {
+  /** Non-loader exports that a loader bundle keeps as locals until it knows whether they are used. */
+  unexportedNames: Set<string>;
+};
+
+export function serverDataLoadersPlugin(
+  api: ConfigAPI & typeof import('@babel/core')
+): PluginObj<ServerDataLoadersState> {
   const { types: t } = api;
 
   const routerAbsoluteRoot = api.caller(getExpoRouterAbsoluteAppRoot);
@@ -20,7 +29,17 @@ export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/c
 
   return {
     name: 'expo-server-data-loaders',
+    pre() {
+      this.unexportedNames = new Set();
+    },
     visitor: {
+      Program: {
+        exit(path, state) {
+          if (state.unexportedNames.size > 0) {
+            removeUnusedUnexportedDeclarations(path, state.unexportedNames);
+          }
+        },
+      },
       ExportDefaultDeclaration(path, state) {
         // Early exit if file is not within the `app/` directory
         if (
@@ -58,11 +77,47 @@ export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/c
         const { declaration, specifiers } = path.node;
 
         // Is this a type export like `export type Foo`?
-        const isTypeExport = path.node.exportKind === 'type';
-        // NOTE(@hassankhan): We should add proper handling for specifiers too
-        const hasSpecifiers = specifiers.length > 0;
+        if (path.node.exportKind === 'type') {
+          return;
+        }
 
-        if (isTypeExport || hasSpecifiers) {
+        if (specifiers.length > 0) {
+          // Read local bindings first. Babel drops the binding named by `exported` on removal.
+          const removedLocals = new Set<Binding>();
+          let removedCount = 0;
+          path.get('specifiers').forEach((specifier) => {
+            if (specifier.isExportSpecifier() && specifier.node.exportKind === 'type') {
+              return;
+            }
+            const exported = specifier.node.exported;
+            const isLoader =
+              specifier.isExportSpecifier() &&
+              isLoaderIdentifier(t.isIdentifier(exported) ? exported.name : exported.value);
+            if (isLoader) {
+              markWithLoaderReference(state);
+            }
+            if (isLoader === isLoaderBundle) {
+              return;
+            }
+            debug('Removing export specifier:', specifier.toString());
+            const local =
+              !path.node.source && specifier.isExportSpecifier()
+                ? path.scope.getBinding(specifier.node.local.name)
+                : undefined;
+            if (local) {
+              removedLocals.add(local);
+            }
+            specifier.remove();
+            removedCount++;
+          });
+
+          if (removedCount > 0) {
+            markForConstantFolding(state);
+            if (path.node.specifiers.length === 0) {
+              path.remove();
+            }
+            removedLocals.forEach(removeUnusedLocalDeclaration);
+          }
           return;
         }
 
@@ -74,23 +129,23 @@ export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/c
             markWithLoaderReference(state);
 
             if (!isLoaderBundle) {
-              // Client bundles: remove loader
               debug('Found and removed loader function declaration');
               markForConstantFolding(state);
               path.remove();
             }
             // Loader bundle: keep the loader
           } else if (name && isLoaderBundle) {
-            // Loader bundle: remove non-loader function declarations
-            debug('Loader bundle: removing non-loader function declaration:', name);
+            debug('Loader bundle: unexporting non-loader function declaration:', name);
             markForConstantFolding(state);
-            path.remove();
+            path.replaceWith(declaration);
+            state.unexportedNames.add(name);
           }
         }
 
         // Handles `export const loader = ...`
         if (t.isVariableDeclaration(declaration)) {
           let hasModified = false;
+          const localDeclarators: t.VariableDeclarator[] = [];
 
           // Check if any declaration is a loader
           const hasLoaderDeclaration = declaration.declarations.some(
@@ -106,20 +161,21 @@ export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/c
           }
 
           if (isLoaderBundle) {
-            // Loader bundle: keep only loader declarations, remove others
+            // Loader bundle: export only loader declarations, and keep others as locals
             declaration.declarations = declaration.declarations.filter(
               (declarator: t.VariableDeclarator) => {
                 const name = t.isIdentifier(declarator.id) ? declarator.id.name : null;
                 if (name && !isLoaderIdentifier(name)) {
-                  debug('Loader bundle: removing non-loader variable declaration:', name);
+                  debug('Loader bundle: unexporting non-loader variable declaration:', name);
                   hasModified = true;
+                  localDeclarators.push(declarator);
+                  state.unexportedNames.add(name);
                   return false;
                 }
                 return true;
               }
             );
           } else {
-            // Client bundles: remove loader declarations
             declaration.declarations = declaration.declarations.filter(
               (declarator: t.VariableDeclarator) => {
                 const name = t.isIdentifier(declarator.id) ? declarator.id.name : null;
@@ -136,8 +192,19 @@ export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/c
           if (hasModified) {
             markForConstantFolding(state);
 
-            // If all declarations were removed, remove the export
-            if (declaration.declarations.length === 0) {
+            const localDeclaration =
+              localDeclarators.length > 0
+                ? t.variableDeclaration(declaration.kind, localDeclarators)
+                : null;
+            if (declaration.declarations.length > 0) {
+              if (localDeclaration) {
+                path.insertBefore(localDeclaration);
+              }
+            } else if (localDeclaration) {
+              // Replace instead of remove. Removal marks the references inside the moved
+              // declarators as removed, so `removeUnusedLocalDeclaration()` ignores them.
+              path.replaceWith(localDeclaration);
+            } else {
               path.remove();
             }
           }
@@ -145,6 +212,64 @@ export function serverDataLoadersPlugin(api: ConfigAPI & typeof import('@babel/c
       },
     },
   };
+}
+
+/**
+ * Removes the unexported declarations that no retained code uses. Removing one declaration can
+ * leave another unused, so this repeats until nothing changes.
+ */
+function removeUnusedUnexportedDeclarations(program: NodePath<t.Program>, names: Set<string>) {
+  // The bindings still point at the paths inside the removed `export` statements.
+  program.scope.crawl();
+  let hasRemoved = true;
+  while (hasRemoved) {
+    hasRemoved = false;
+    for (const name of names) {
+      const binding = program.scope.getBinding(name);
+      if (!binding || removeUnusedLocalDeclaration(binding)) {
+        names.delete(name);
+        hasRemoved = true;
+      }
+    }
+  }
+}
+
+/** Removes the top-level declaration of `binding` when nothing uses it. Returns whether it did. */
+function removeUnusedLocalDeclaration(binding: Binding): boolean {
+  if (binding.constantViolations.length > 0) {
+    return false;
+  }
+  const declaration = binding.path;
+  const isUsed = binding.referencePaths.some(
+    (reference) =>
+      !reference.find((ancestor) => ancestor.removed) &&
+      !reference.findParent((ancestor) => ancestor.isTSType()) &&
+      !reference.isDescendant(declaration)
+  );
+  if (isUsed) {
+    return false;
+  }
+
+  if (declaration.isFunctionDeclaration() || declaration.isClassDeclaration()) {
+    if (!declaration.parentPath.isProgram()) {
+      return false;
+    }
+    declaration.remove();
+    return true;
+  }
+  if (declaration.isVariableDeclarator() && declaration.get('id').isIdentifier()) {
+    const variableDeclaration = declaration.parentPath as NodePath<t.VariableDeclaration>;
+    if (!variableDeclaration.parentPath.isProgram()) {
+      return false;
+    }
+    if (variableDeclaration.node.declarations.length === 1) {
+      variableDeclaration.remove();
+    } else {
+      declaration.remove();
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
