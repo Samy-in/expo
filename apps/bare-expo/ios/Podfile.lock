@@ -778,6 +778,7 @@ PODS:
     - EASClient
     - EXManifests
     - ExpoModulesCore
+    - ExpoObserveInterface
     - ExpoStructuredHeaders
     - EXUpdatesInterface
     - hermes-engine
@@ -808,6 +809,7 @@ PODS:
     - EXManifests
     - ExpoModulesCore
     - ExpoModulesTestCore
+    - ExpoObserveInterface
     - ExpoStructuredHeaders
     - EXUpdatesInterface
     - hermes-engine
