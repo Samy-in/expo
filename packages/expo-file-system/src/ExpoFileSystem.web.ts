@@ -73,6 +73,10 @@ export default {
   FileSystemFile,
   FileSystemUploadTask,
   FileSystemDownloadTask,
+  addListener: () => {
+    console.warn('expo-file-system is not supported on web');
+    return { remove: () => {} };
+  },
   downloadFileAsync: () => {
     console.warn('expo-file-system is not supported on web');
     return Promise.resolve();
