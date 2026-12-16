@@ -1,5 +1,12 @@
 # Changelog
 
+## 59.0.2
+
+### Patch Changes
+
+- Updated dependencies. ([#55615](https://github.com/expo/expo/pull/55615))
+  - expo-build-properties@59.0.2
+
 ## 59.0.1
 
 ### Patch Changes

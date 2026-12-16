@@ -1,5 +1,16 @@
 # Changelog
 
+## 59.1.0
+
+### Minor Changes
+
+- [iOS] Add a `displayMode` option to `searchable` to keep a `navigationBarDrawer` search field always visible. ([#55622](https://github.com/expo/expo/pull/55622) by [@expo-bot](https://github.com/expo-bot))
+
+### Patch Changes
+
+- [iOS] Add `imageAssetName` to community `MenuView` actions to show an image or symbol set from the app's asset catalog. `image` only takes SF Symbol names, so a custom symbol had no way to appear. ([#54488](https://github.com/expo/expo/pull/54488) by [@dileepapeiris](https://github.com/dileepapeiris))
+- [Android] Add `BackHandler` to `@expo/ui/jetpack-compose` to handle system Back inside a `ModalBottomSheet` or other Compose content. ([#55620](https://github.com/expo/expo/pull/55620) by [@hakilee](https://github.com/hakilee))
+
 ## 59.0.2
 
 ### Patch Changes
