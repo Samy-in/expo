@@ -1,6 +1,10 @@
-import { type PermissionResponse, PermissionStatus } from 'expo';
+import { NativeModule, registerWebModule, type PermissionResponse, PermissionStatus } from 'expo';
 
-import type { MediaTypeObject, SortByObject } from './MediaLibrary';
+import type { MediaLibraryAssetsChangeEvent, MediaTypeObject, SortByObject } from './MediaLibrary';
+
+type ExpoMediaLibraryModuleEvents = {
+  mediaLibraryDidChange(event: MediaLibraryAssetsChangeEvent): void;
+};
 
 const noPermissionResponse: PermissionResponse = {
   status: PermissionStatus.UNDETERMINED,
@@ -9,10 +13,11 @@ const noPermissionResponse: PermissionResponse = {
   expires: 'never',
 };
 
-export default {
+class ExpoMediaLibraryModule extends NativeModule<ExpoMediaLibraryModuleEvents> {
   get CHANGE_LISTENER_NAME(): string {
     return 'mediaLibraryDidChange';
-  },
+  }
+
   get MediaType(): MediaTypeObject {
     return {
       audio: 'audio',
@@ -20,7 +25,8 @@ export default {
       video: 'video',
       unknown: 'unknown',
     };
-  },
+  }
+
   get SortBy(): SortByObject {
     return {
       default: 'default',
@@ -31,12 +37,15 @@ export default {
       modificationTime: 'modificationTime',
       duration: 'duration',
     };
-  },
+  }
 
   async getPermissionsAsync(_writeOnly: boolean): Promise<PermissionResponse> {
     return noPermissionResponse;
-  },
+  }
+
   async requestPermissionsAsync(_writeOnly: boolean): Promise<PermissionResponse> {
     return noPermissionResponse;
-  },
-};
+  }
+}
+
+export default registerWebModule(ExpoMediaLibraryModule, 'ExpoMediaLibrary');
