@@ -17,6 +17,7 @@ import {
 } from '@expo/metro-config/build/serializer/serializerAssets';
 import { sourceMapStringNonBlocking } from '@expo/metro-config/build/serializer/sourceMap';
 import type { TransformProfile } from '@expo/metro/metro-babel-transformer';
+import type { ChangeEvent } from '@expo/metro/metro-file-map';
 import type { CustomResolverOptions } from '@expo/metro/metro-resolver';
 import baseJSBundle from '@expo/metro/metro/DeltaBundler/Serializers/baseJSBundle';
 import type {
@@ -129,6 +130,13 @@ type SSRLoadModuleFunc = <T extends Record<string, any>>(
 
 type LoaderRouteModule = { loader?: LoaderFunction<unknown> };
 
+type LoaderGraph = {
+  entryFilePath: string;
+  graph: GraphRevision['graph'];
+  /** The last request build of this graph failed. A change to any file can fix it. */
+  hasFailedBuild?: boolean;
+};
+
 type ResolveMetadataFunction =
   typeof import('@expo/router-server/build/server/render').resolveMetadata;
 
@@ -201,9 +209,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
   private terminalReporter: MetroTerminalReporter | null = null;
   private hmrServer: MetroHmrServer<MetroHmrClient> | null = null;
   private ssrHmrClients: Map<string, MetroHmrClient> = new Map();
-  private loaderGraphListeners: Map<string, () => void> = new Map();
-  private pendingLoaderInvalidationChangeIds: Set<string> = new Set();
-  private failedLoaderGraphs: Set<string> = new Set();
+  private loaderGraphs: Map<string, LoaderGraph> = new Map();
   isReactServerComponentsEnabled?: boolean;
   isReactServerRoutesEnabled?: boolean;
 
@@ -1546,6 +1552,8 @@ export class MetroBundlerDevServer extends BundlerDevServer {
             server,
           },
           ({ changes, rootDir }) => {
+            this.invalidateLoaderDataForFileChanges({ changes, rootDir });
+
             if (hasApiRoutes) {
               // NOTE(EvanBacon): We aren't sure what files the API routes are using so we'll just invalidate
               // aggressively to ensure we always have the latest. The only caching we really get here is for
@@ -1672,12 +1680,7 @@ export class MetroBundlerDevServer extends BundlerDevServer {
         this.terminalReporter = null;
         this.hmrServer = null;
         this.ssrHmrClients = new Map();
-        for (const unlisten of this.loaderGraphListeners.values()) {
-          unlisten();
-        }
-        this.loaderGraphListeners.clear();
-        this.pendingLoaderInvalidationChangeIds.clear();
-        this.failedLoaderGraphs.clear();
+        this.loaderGraphs.clear();
         callback?.(err);
       });
     };
@@ -2133,90 +2136,66 @@ export class MetroBundlerDevServer extends BundlerDevServer {
     this.registerSsrHmrAsync(url.toString(), onReload);
   }
 
-  // Subscribe to a loader bundle's Metro graph so we can broadcast `loader-invalidate` and
-  // drop the SSR module eval cache when the loader's dependency graph is dirtied. This avoids
-  // the full-page reload the old stub used and keeps client state across loader edits.
-  private setupLoaderGraphListener(
+  // Keep a loader bundle's Metro graph, so that a file change can broadcast `loader-invalidate`
+  // and drop the SSR module eval cache when the change is in the graph.
+  private recordLoaderGraph(
     graphId: string,
     resolvedEntryFilePath: string,
     graph: GraphRevision['graph']
   ) {
-    if (this.loaderGraphListeners.has(graphId) || !this.metro) {
+    this.loaderGraphs.set(graphId, { entryFilePath: resolvedEntryFilePath, graph });
+  }
+
+  private markLoaderBuildFailed(resolvedEntryFilePath: string) {
+    for (const loaderGraph of this.loaderGraphs.values()) {
+      if (loaderGraph.entryFilePath === resolvedEntryFilePath) {
+        loaderGraph.hasFailedBuild = true;
+      }
+    }
+  }
+
+  // This does not build. It finds the changes that the next loader request rebuilds, with the
+  // rules that Metro's `DeltaCalculator` applies before a graph update.
+  private invalidateLoaderDataForFileChanges({
+    changes,
+    rootDir,
+  }: Pick<ChangeEvent, 'changes' | 'rootDir'>) {
+    const changedFiles = [...changes.addedFiles, ...changes.modifiedFiles, ...changes.removedFiles];
+    const changedFilePaths = changedFiles.map(([canonicalPath]) =>
+      path.join(rootDir, canonicalPath)
+    );
+    const addedFilePaths = [...changes.addedFiles].map(([canonicalPath]) =>
+      path.join(rootDir, canonicalPath)
+    );
+    // Metro rebuilds all modules of each graph after a symlink or `package.json` change.
+    const resetsGraphs = changedFiles.some(
+      ([canonicalPath, metadata]) =>
+        metadata.isSymlink || path.basename(canonicalPath) === 'package.json'
+    );
+
+    let hasChangedLoaderGraph = false;
+    for (const { entryFilePath, graph, hasFailedBuild } of this.loaderGraphs.values()) {
+      if (
+        hasLoaderExport(graph) &&
+        (hasFailedBuild ||
+          resetsGraphs ||
+          changedFilePaths.some((filePath) => graph.dependencies.has(filePath)) ||
+          addedFilePaths.some((filePath) => hasRequireContextMatch(graph, filePath)))
+      ) {
+        debugEvent('loader_graph_changed', { path: entryFilePath });
+        hasChangedLoaderGraph = true;
+      }
+    }
+    if (!hasChangedLoaderGraph) {
       return;
     }
 
-    const deltaBundler = this.metro.getBundler().getDeltaBundler();
-    // Metro's public type for `listen()` declares the callback as `() => Promise<void>`, but at
-    // runtime DeltaCalculator emits `{ logger, changeId }`. Cast through a narrow local type so
-    // we can dedupe shared file-change events across multiple loader graphs.
-    type DeltaChangeEvent = { changeId?: string };
-    const onChange = async (changeEvent?: DeltaChangeEvent) => {
-      // Metro emits `change` for every watched file, also for a file that is not in this graph.
-      if (!(await this.hasLoaderGraphChangedAsync(graphId, graph))) {
-        return;
-      }
+    this.clearServerModules();
 
-      debugEvent('loader_graph_changed', { path: resolvedEntryFilePath });
-
-      if (!this.shouldBroadcastLoaderInvalidation(changeEvent?.changeId)) {
-        return;
-      }
-
-      this.clearServerModules();
-
-      this.broadcastMessage('sendDevCommand', {
-        name: 'loader-invalidate',
-        data: { scope: 'all' },
-      });
-    };
-
-    const unlisten = deltaBundler.listen(graph, onChange as () => Promise<void>);
-    this.loaderGraphListeners.set(graphId, unlisten);
-  }
-
-  private async hasLoaderGraphChangedAsync(
-    graphId: string,
-    graph: GraphRevision['graph']
-  ): Promise<boolean> {
-    // Read the graph before the update, because an edit can remove the loader.
-    const hadLoader = hasLoaderExport(graph);
-    try {
-      const bundler = this.metro?.getBundler();
-      const revision = await bundler?.getRevisionByGraphId(graphId);
-      if (!bundler || !revision) {
-        return false;
-      }
-      const { delta } = await bundler.updateGraph(revision, false);
-      // An exact revert of the edit that failed gives an empty delta.
-      const hasRecovered = this.failedLoaderGraphs.delete(graphId);
-      const hasChangedModules =
-        delta.added.size > 0 || delta.modified.size > 0 || delta.deleted.size > 0;
-      return (hasRecovered || hasChangedModules) && (hadLoader || hasLoaderExport(graph));
-    } catch {
-      // The next loader request reports the build error.
-      this.failedLoaderGraphs.add(graphId);
-      return hadLoader;
-    }
-  }
-
-  private shouldBroadcastLoaderInvalidation(changeId?: string) {
-    if (!changeId) {
-      return true;
-    }
-
-    if (this.pendingLoaderInvalidationChangeIds.has(changeId)) {
-      return false;
-    }
-
-    this.pendingLoaderInvalidationChangeIds.add(changeId);
-    // All listeners for a single filesystem change get the same `changeId`, and each listener
-    // gets here after its graph update. A listener that gets here after the timeout sends a
-    // second command. The timeout bounds memory: without it, this Set would accumulate one entry
-    // per change for the lifetime of the dev server.
-    setTimeout(() => {
-      this.pendingLoaderInvalidationChangeIds.delete(changeId);
-    }, 500);
-    return true;
+    this.broadcastMessage('sendDevCommand', {
+      name: 'loader-invalidate',
+      data: { scope: 'all' },
+    });
   }
 
   // Direct Metro access
@@ -2295,6 +2274,11 @@ export class MetroBundlerDevServer extends BundlerDevServer {
       type: 'bundle_build_started',
     });
 
+    const isDevLoaderBundle =
+      !this.instanceMetroOptions.isExporting &&
+      transformOptions.dev !== false &&
+      transformOptions.customTransformOptions?.isLoaderBundle === 'true';
+
     try {
       let delta: DeltaResult;
       let revision: GraphRevision;
@@ -2338,17 +2322,16 @@ export class MetroBundlerDevServer extends BundlerDevServer {
           revision = props.revision;
         }
       } catch (error) {
+        if (isDevLoaderBundle) {
+          this.markLoaderBuildFailed(resolvedEntryFilePath);
+        }
         attachImportStackToRootMessage(error);
         dropStackIfContainsCodeFrame(error);
         throw error;
       }
 
-      if (
-        !this.instanceMetroOptions.isExporting &&
-        transformOptions.dev !== false &&
-        transformOptions.customTransformOptions?.isLoaderBundle === 'true'
-      ) {
-        this.setupLoaderGraphListener(revision.graphId, resolvedEntryFilePath, revision.graph);
+      if (isDevLoaderBundle) {
+        this.recordLoaderGraph(revision.graphId, resolvedEntryFilePath, revision.graph);
       }
 
       bundlePerfLogger?.annotate({
@@ -2603,6 +2586,12 @@ function hasLoaderExport(graph: GraphRevision['graph']): boolean {
           typeof (output.data as { loaderReference?: unknown } | null)?.loaderReference === 'string'
       )
   );
+}
+
+function hasRequireContextMatch(graph: GraphRevision['graph'], addedFilePath: string): boolean {
+  const contextModulePaths = new Set<string>();
+  graph.markModifiedContextModules(addedFilePath, contextModulePaths);
+  return contextModulePaths.size > 0;
 }
 
 function getBuildID(buildNumber: number): string {
