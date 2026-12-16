@@ -12,4 +12,10 @@ describe('Clipboard', () => {
     // Browser needs to allow access to Clipboard, so the above will
     // be called, but it will fail.
   });
+
+  it('returns a subscription from addClipboardListener instead of throwing', () => {
+    const subscription = Clipboard.addClipboardListener(() => {});
+    expect(typeof subscription.remove).toBe('function');
+    subscription.remove();
+  });
 });

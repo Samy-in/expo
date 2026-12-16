@@ -1,4 +1,7 @@
+import { NativeModule, registerWebModule } from 'expo';
+
 import type {
+  ClipboardEvent,
   ClipboardImage,
   GetImageOptions,
   GetStringOptions,
@@ -22,7 +25,11 @@ import {
   isClipboardPermissionDeniedAsync,
 } from './Utils';
 
-export default {
+type ExpoClipboardEvents = {
+  onClipboardChanged: (event: ClipboardEvent) => void;
+};
+
+class ExpoClipboardModule extends NativeModule<ExpoClipboardEvents> {
   async getStringAsync(options: GetStringOptions): Promise<string> {
     if (!navigator.clipboard) {
       throw new ClipboardUnavailableException();
@@ -69,7 +76,8 @@ export default {
         return Promise.reject(new Error('Unable to retrieve item from clipboard'));
       }
     }
-  },
+  }
+
   async setStringAsync(text: string, options: SetStringOptions): Promise<boolean> {
     switch (options.inputFormat) {
       case StringFormat.HTML: {
@@ -106,10 +114,12 @@ export default {
         }
       }
     }
-  },
+  }
+
   async hasStringAsync(): Promise<boolean> {
     return await clipboardHasTypesAsync(['text/plain', 'text/html']);
-  },
+  }
+
   async getImageAsync(_options: GetImageOptions): Promise<ClipboardImage | null> {
     if (!navigator.clipboard) {
       throw new ClipboardUnavailableException();
@@ -138,7 +148,8 @@ export default {
       }
       throw new PasteFailureException(error.message);
     }
-  },
+  }
+
   async setImageAsync(base64image: string, _options?: SetImageOptions): Promise<void> {
     if (!navigator.clipboard) {
       throw new ClipboardUnavailableException();
@@ -156,13 +167,14 @@ export default {
     } catch (err: any) {
       throw new CopyFailureException(err.message);
     }
-  },
+  }
+
   async hasImageAsync(): Promise<boolean> {
     return await clipboardHasTypesAsync(['image/png', 'image/jpeg']);
-  },
-  addClipboardListener(): void {},
-  removeClipboardListener(): void {},
-};
+  }
+}
+
+export default registerWebModule(ExpoClipboardModule, 'ExpoClipboard');
 
 /**
  * Resolves to true if clipboard has one of provided {@link types}.
@@ -192,7 +204,9 @@ async function clipboardHasTypesAsync(types: string[]): Promise<boolean> {
 function createHtmlClipboardItem(htmlString: string): ClipboardItem {
   return new ClipboardItem({
     'text/html': new Blob([htmlString], { type: 'text/html' }),
-    'text/plain': new Blob([htmlToPlainText(htmlString)], { type: 'text/plain' }),
+    'text/plain': new Blob([htmlToPlainText(htmlString)], {
+      type: 'text/plain',
+    }),
   });
 }
 
