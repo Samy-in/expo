@@ -1,6 +1,7 @@
 import type {
   Code,
   DefinedNativePlugin,
+  NativeBinding,
   NativeNodePath,
   NativeScope,
   SourceFragment,
@@ -279,6 +280,21 @@ function variableDeclarationParts(
 const isInsideRange = (range: SourceRange, reference: SourceRange) =>
   reference.start >= range.start && reference.end <= range.end;
 
+/** Whether code outside `declaration` and outside every removed range reads or writes `binding`. */
+function isUsedOutside(
+  binding: NativeBinding,
+  declaration: SourceRange,
+  removedRanges: readonly SourceRange[]
+): boolean {
+  // Type references such as `typeof getData` are neither reads nor writes.
+  return binding.references.some(
+    (reference) =>
+      (reference.read || reference.write) &&
+      !isInsideRange(declaration, reference) &&
+      !removedRanges.some((range) => isInsideRange(range, reference))
+  );
+}
+
 /**
  * Applies the loader bundle edits to the deferred non-loader exports. Each export becomes a local
  * when retained code uses it, and is removed otherwise. Removing one export can leave another
@@ -318,14 +334,7 @@ function applyDeferredExports(state: ExpoRouterExportState): void {
       const binding = scope.getBinding(name);
       const declaration = binding?.path;
       if (!binding || !declaration) continue;
-      // Type references such as `typeof getData` are neither reads nor writes.
-      const isUsed = binding.references.some(
-        (reference) =>
-          (reference.read || reference.write) &&
-          !isInsideRange(declaration, reference) &&
-          !removedRanges.some((range) => isInsideRange(range, reference))
-      );
-      if (!isUsed) {
+      if (!isUsedOutside(binding, declaration, removedRanges)) {
         removedNames.add(name);
         removedRanges.push(declaration);
         hasRemoved = true;
@@ -399,14 +408,7 @@ function findUnusedTopLevelDeclaration(
   const binding = scope.getBinding(name);
   const declaration = binding?.path;
   if (!binding || !declaration) return null;
-  // Type references such as `typeof getData` are neither reads nor writes.
-  const isUsed = binding.references.some(
-    (reference) =>
-      (reference.read || reference.write) &&
-      !isInsideRange(declaration, reference) &&
-      !removedSpecifiers.some((specifier) => isInsideRange(specifier, reference))
-  );
-  if (isUsed) return null;
+  if (isUsedOutside(binding, declaration, removedSpecifiers)) return null;
   if (declaration.type === 'Function' || declaration.type === 'Class') {
     return declaration.parent?.type === 'Program' ? declaration : null;
   }
